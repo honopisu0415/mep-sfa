@@ -58,13 +58,52 @@ alter table public.stores add column if not exists staff_open boolean not null d
 -- 店長もパスワードなしで入れる（店長が設定で切り替え）
 alter table public.stores add column if not exists manager_open boolean not null default true;
 
+-- 個人アカウント（シフトと関係ない人も持てる）。店舗とつなぐとシフト作成に自動で入れる
+create table if not exists public.users (
+  id          uuid primary key default gen_random_uuid(),
+  login_id    text not null unique,
+  name        text not null,
+  pw_hash     text not null,
+  store_id    uuid references public.stores(id) on delete set null,
+  store_role  text check (store_role in ('staff','manager')),
+  staff_id    text,
+  link_hash   text,
+  fail_count  int not null default 0,
+  locked_until timestamptz,
+  created_at  timestamptz not null default now(),
+  updated_at  timestamptz not null default now()
+);
+create table if not exists public.user_sessions (
+  token      uuid primary key default gen_random_uuid(),
+  user_id    uuid not null references public.users(id) on delete cascade,
+  expires_at timestamptz not null
+);
+-- 個人のタスク（本人だけが読み書きできる）
+create table if not exists public.tasks (
+  id         uuid primary key default gen_random_uuid(),
+  user_id    uuid not null references public.users(id) on delete cascade,
+  title      text not null,
+  note       text not null default '',
+  due        date,
+  priority   int not null default 2 check (priority between 1 and 3),
+  done       boolean not null default false,
+  done_at    timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists tasks_user_idx on public.tasks(user_id);
+
 -- ブラウザから直接テーブルを読み書きさせない（下の関数経由のみ）
 alter table public.app_global enable row level security;
 alter table public.stores     enable row level security;
 alter table public.months     enable row level security;
 alter table public.wishes     enable row level security;
 alter table public.sessions   enable row level security;
+alter table public.users         enable row level security;
+alter table public.user_sessions enable row level security;
+alter table public.tasks         enable row level security;
 revoke all on public.app_global, public.stores, public.months, public.wishes, public.sessions from anon, authenticated;
+revoke all on public.users, public.user_sessions, public.tasks from anon, authenticated;
 
 -- ---------------------------------------------------------------------
 -- 内部ヘルパー
@@ -556,13 +595,249 @@ end $$;
 -- ---------------------------------------------------------------------
 -- バックアップ（全体管理者のみ）
 -- ---------------------------------------------------------------------
+-- ---------------------------------------------------------------------
+-- 個人アカウント
+-- ---------------------------------------------------------------------
+create or replace function public._valid_login(p text) returns boolean
+language sql immutable as $$ select p ~ '^[a-z0-9][a-z0-9._-]{2,31}$' $$;
+
+-- ログイン状態の確認（使うたびに180日延長）。ユーザーIDを返す
+create or replace function public._uauth(p_token uuid) returns uuid
+language plpgsql volatile set search_path = public, extensions as $$
+declare u uuid;
+begin
+  select user_id into u from user_sessions where token = p_token and expires_at > now();
+  if u is null then raise exception 'AUTH' using hint = 'ログインし直してください'; end if;
+  update user_sessions set expires_at = now() + interval '180 days' where token = p_token;
+  return u;
+end $$;
+
+create or replace function public._user_new_session(p_user uuid) returns uuid
+language plpgsql volatile set search_path = public, extensions as $$
+declare t uuid;
+begin
+  delete from user_sessions where expires_at < now();
+  insert into user_sessions(user_id, expires_at) values (p_user, now() + interval '180 days') returning token into t;
+  return t;
+end $$;
+
+create or replace function public._user_json(p_user uuid) returns jsonb
+language sql stable set search_path = public, extensions as $$
+  select jsonb_build_object('login', u.login_id, 'name', u.name,
+    'store', case when s.id is null then null else jsonb_build_object('code', s.code, 'name', s.name) end,
+    'role', case when s.id is null then null else u.store_role end,
+    'staffId', case when s.id is null then null else u.staff_id end,
+    'staffName', (select e->>'name' from jsonb_array_elements(coalesce(s.settings->'staff','[]'::jsonb)) e where e->>'id' = u.staff_id limit 1))
+  from users u left join stores s on s.id = u.store_id where u.id = p_user;
+$$;
+
+create or replace function public.user_register(p_login text, p_name text, p_password text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid;
+begin
+  p_login := lower(trim(coalesce(p_login,'')));
+  if not _valid_login(p_login) then raise exception 'BAD_LOGIN_ID'; end if;
+  if length(trim(coalesce(p_name,''))) = 0 or length(trim(p_name)) > 30 then raise exception 'BAD_NAME'; end if;
+  if length(coalesce(p_password,'')) < 6 then raise exception 'WEAK'; end if;
+  if (select count(*) from users where created_at > now() - interval '1 hour') >= 60 then raise exception 'TOO_MANY'; end if;
+  if exists(select 1 from users where login_id = p_login) then raise exception 'LOGIN_TAKEN'; end if;
+  insert into users(login_id, name, pw_hash) values (p_login, trim(p_name), _hash(p_password)) returning id into uid;
+  return jsonb_build_object('ok', true, 'token', _user_new_session(uid), 'me', _user_json(uid));
+end $$;
+
+create or replace function public.user_login(p_login text, p_password text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare u users;
+begin
+  select * into u from users where login_id = lower(trim(coalesce(p_login,'')));
+  if u.id is null then return jsonb_build_object('ok', false, 'error', 'BAD_USER_LOGIN'); end if;
+  if u.locked_until is not null and u.locked_until > now() then return jsonb_build_object('ok', false, 'error', 'LOCKED'); end if;
+  if not _check(p_password, u.pw_hash) then
+    update users set
+      fail_count = case when fail_count + 1 >= 10 then 0 else fail_count + 1 end,
+      locked_until = case when fail_count + 1 >= 10 then now() + interval '10 minutes' else locked_until end
+    where id = u.id;
+    return jsonb_build_object('ok', false, 'error', 'BAD_USER_LOGIN');
+  end if;
+  update users set fail_count = 0, locked_until = null where id = u.id;
+  return jsonb_build_object('ok', true, 'token', _user_new_session(u.id), 'me', _user_json(u.id));
+end $$;
+
+create or replace function public.user_me(p_token uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+begin return _user_json(_uauth(p_token)); end $$;
+
+create or replace function public.user_logout(p_token uuid) returns jsonb
+language sql volatile security definer set search_path = public, extensions as $$
+  delete from user_sessions where token = p_token; select jsonb_build_object('ok', true);
+$$;
+
+-- 名前・パスワードの変更（パスワードを変えるときは今のパスワードが必要。ほかの端末のログインは切れる）
+create or replace function public.user_update(p_token uuid, p_name text, p_old text, p_new text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid := _uauth(p_token); u users;
+begin
+  select * into u from users where id = uid;
+  if p_name is not null then
+    if length(trim(p_name)) = 0 or length(trim(p_name)) > 30 then raise exception 'BAD_NAME'; end if;
+    update users set name = trim(p_name), updated_at = now() where id = uid;
+  end if;
+  if coalesce(p_new,'') <> '' then
+    if not _check(coalesce(p_old,''), u.pw_hash) then raise exception 'BAD_PASSWORD'; end if;
+    if length(p_new) < 6 then raise exception 'WEAK'; end if;
+    update users set pw_hash = _hash(p_new), updated_at = now() where id = uid;
+    delete from user_sessions where user_id = uid and token <> p_token;
+  end if;
+  return _user_json(uid);
+end $$;
+
+-- 店舗とつなぐときに名前を選ぶための一覧（社員のログイン画面で見えるのと同じ範囲）
+create or replace function public.user_store_staff(p_token uuid, p_code text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare s stores;
+begin
+  perform _uauth(p_token);
+  select * into s from stores where code = lower(trim(coalesce(p_code,'')));
+  if s.id is null then raise exception 'NO_STORE'; end if;
+  return jsonb_build_object('code', s.code, 'name', s.name, 'staffOpen', s.staff_open, 'managerOpen', s.manager_open,
+    'staff', coalesce((select jsonb_agg(jsonb_build_object('id', e->>'id', 'name', e->>'name'))
+                       from jsonb_array_elements(coalesce(s.settings->'staff','[]'::jsonb)) e where coalesce((e->>'active')::boolean, true)), '[]'::jsonb));
+end $$;
+
+-- アカウントを店舗につなぐ（社員なら自分の名前も選ぶ）。パスワードが必要な店舗はここで1回だけ入力
+create or replace function public.user_link_store(p_token uuid, p_code text, p_role text, p_staff_id text, p_password text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid := _uauth(p_token); s stores; h text;
+begin
+  select * into s from stores where code = lower(trim(coalesce(p_code,'')));
+  if s.id is null then raise exception 'NO_STORE'; end if;
+  if p_role not in ('staff','manager') then raise exception 'BAD_DATA'; end if;
+  if p_role = 'staff' then
+    if not exists (select 1 from jsonb_array_elements(coalesce(s.settings->'staff','[]'::jsonb)) e where e->>'id' = p_staff_id) then raise exception 'NO_STAFF'; end if;
+    h := s.staff_hash;
+    if not s.staff_open and not _check(coalesce(p_password,''), s.staff_hash) then raise exception 'BAD_PASSWORD'; end if;
+  else
+    h := s.manager_hash;
+    if not s.manager_open and not _check(coalesce(p_password,''), s.manager_hash) then raise exception 'BAD_PASSWORD'; end if;
+  end if;
+  update users set store_id = s.id, store_role = p_role, staff_id = case when p_role = 'staff' then p_staff_id else null end,
+                   link_hash = h, updated_at = now() where id = uid;
+  return _user_json(uid);
+end $$;
+
+create or replace function public.user_unlink_store(p_token uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid := _uauth(p_token);
+begin
+  update users set store_id = null, store_role = null, staff_id = null, link_hash = null, updated_at = now() where id = uid;
+  return _user_json(uid);
+end $$;
+
+-- つないだ店舗のシフト作成に入るためのログイン（パスワードなしの店舗、またはつないだあとパスワードが変わっていない店舗）
+create or replace function public.user_store_session(p_token uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid := _uauth(p_token); u users; s stores; open_ boolean; h text;
+begin
+  select * into u from users where id = uid;
+  if u.store_id is null then return jsonb_build_object('ok', false, 'error', 'NOT_LINKED'); end if;
+  select * into s from stores where id = u.store_id;
+  if u.store_role = 'manager' then open_ := s.manager_open; h := s.manager_hash; else open_ := s.staff_open; h := s.staff_hash; end if;
+  if not open_ and coalesce(u.link_hash,'') <> h then return jsonb_build_object('ok', false, 'error', 'NEED_RELINK'); end if;
+  return jsonb_build_object('ok', true, 'token', _new_session(u.store_role, s.id), 'role', u.store_role, 'staffId', u.staff_id,
+                            'store', jsonb_build_object('code', s.code, 'name', s.name));
+end $$;
+
+-- タスク
+create or replace function public.task_list(p_token uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid := _uauth(p_token);
+begin
+  return coalesce((select jsonb_agg(jsonb_build_object('id', id, 'title', title, 'note', note, 'due', due, 'priority', priority,
+            'done', done, 'doneAt', done_at, 'createdAt', created_at, 'updatedAt', updated_at) order by done, due nulls last, priority, created_at)
+          from tasks where user_id = uid), '[]'::jsonb);
+end $$;
+
+create or replace function public.task_save(p_token uuid, p_task jsonb) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid := _uauth(p_token); tid uuid; t text; pr int; d date; dn boolean;
+begin
+  t := trim(coalesce(p_task->>'title',''));
+  if length(t) = 0 or length(t) > 200 then raise exception 'BAD_TITLE'; end if;
+  if length(coalesce(p_task->>'note','')) > 4000 then raise exception 'BAD_DATA'; end if;
+  pr := coalesce(nullif(p_task->>'priority','')::int, 2); if pr not between 1 and 3 then pr := 2; end if;
+  d := nullif(p_task->>'due','')::date;
+  dn := coalesce((p_task->>'done')::boolean, false);
+  if coalesce(p_task->>'id','') <> '' then
+    update tasks set title = t, note = coalesce(p_task->>'note',''), due = d, priority = pr,
+                     done_at = case when dn and not done then now() when not dn then null else done_at end, done = dn, updated_at = now()
+     where id = (p_task->>'id')::uuid and user_id = uid returning id into tid;
+    if tid is null then raise exception 'NOT_FOUND'; end if;
+  else
+    if (select count(*) from tasks where user_id = uid) >= 3000 then raise exception 'TOO_MANY'; end if;
+    insert into tasks(user_id, title, note, due, priority, done, done_at) values (uid, t, coalesce(p_task->>'note',''), d, pr, dn, case when dn then now() end)
+    returning id into tid;
+  end if;
+  return (select jsonb_build_object('id', id, 'title', title, 'note', note, 'due', due, 'priority', priority, 'done', done, 'doneAt', done_at,
+            'createdAt', created_at, 'updatedAt', updated_at) from tasks where id = tid);
+end $$;
+
+create or replace function public.task_delete(p_token uuid, p_id uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid := _uauth(p_token);
+begin
+  delete from tasks where id = p_id and user_id = uid;
+  return jsonb_build_object('ok', true);
+end $$;
+
+create or replace function public.task_clear_done(p_token uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid := _uauth(p_token); n int;
+begin
+  delete from tasks where user_id = uid and done; get diagnostics n = row_count;
+  return jsonb_build_object('ok', true, 'deleted', n);
+end $$;
+
+-- 全体管理者：アカウントの一覧・パスワード再設定・削除（タスクの中身は見ない）
+create or replace function public.admin_list_users(p_token uuid) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+begin
+  perform _auth(p_token, 'admin');
+  return coalesce((select jsonb_agg(jsonb_build_object('login', u.login_id, 'name', u.name, 'created_at', u.created_at,
+            'store', s.name, 'storeCode', s.code, 'role', case when s.id is null then null else u.store_role end,
+            'tasks', (select count(*) from tasks t where t.user_id = u.id)) order by u.created_at)
+          from users u left join stores s on s.id = u.store_id), '[]'::jsonb);
+end $$;
+
+create or replace function public.admin_reset_user_password(p_token uuid, p_login text, p_new text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid;
+begin
+  perform _auth(p_token, 'admin');
+  if length(coalesce(p_new,'')) < 6 then raise exception 'WEAK'; end if;
+  update users set pw_hash = _hash(p_new), fail_count = 0, locked_until = null, updated_at = now() where login_id = lower(trim(p_login)) returning id into uid;
+  if uid is null then raise exception 'NOT_FOUND'; end if;
+  delete from user_sessions where user_id = uid;
+  return jsonb_build_object('ok', true);
+end $$;
+
+create or replace function public.admin_delete_user(p_token uuid, p_login text) returns jsonb
+language plpgsql volatile security definer set search_path = public, extensions as $$
+declare uid uuid;
+begin
+  perform _auth(p_token, 'admin');
+  delete from users where login_id = lower(trim(p_login)) returning id into uid;
+  if uid is null then raise exception 'NOT_FOUND'; end if;
+  return jsonb_build_object('ok', true);
+end $$;
+
 create or replace function public.admin_backup_info(p_token uuid) returns jsonb
 language plpgsql volatile security definer set search_path = public, extensions as $$
 begin
   perform _auth(p_token, 'admin');
   return jsonb_build_object(
     'last', (select value->>'at' from app_global where key = 'lastBackup'),
-    'stores', (select count(*) from stores), 'months', (select count(*) from months), 'wishes', (select count(*) from wishes));
+    'stores', (select count(*) from stores), 'months', (select count(*) from months), 'wishes', (select count(*) from wishes),
+    'users', (select count(*) from users), 'tasks', (select count(*) from tasks));
 end $$;
 
 create or replace function public.admin_export(p_token uuid) returns jsonb
@@ -576,7 +851,11 @@ begin
     'stores', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'code', code, 'name', name, 'manager_hash', manager_hash,
                  'staff_hash', staff_hash, 'staff_open', staff_open, 'manager_open', manager_open, 'settings', settings) order by created_at) from stores), '[]'::jsonb),
     'months', coalesce((select jsonb_agg(jsonb_build_object('store_id', store_id, 'ym', ym, 'doc', doc) order by store_id, ym) from months), '[]'::jsonb),
-    'wishes', coalesce((select jsonb_agg(jsonb_build_object('store_id', store_id, 'ym', ym, 'staff_id', staff_id, 'data', data)) from wishes), '[]'::jsonb));
+    'wishes', coalesce((select jsonb_agg(jsonb_build_object('store_id', store_id, 'ym', ym, 'staff_id', staff_id, 'data', data)) from wishes), '[]'::jsonb),
+    'users', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'login_id', login_id, 'name', name, 'pw_hash', pw_hash, 'store_id', store_id,
+                 'store_role', store_role, 'staff_id', staff_id, 'link_hash', link_hash, 'created_at', created_at)) from users), '[]'::jsonb),
+    'tasks', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'user_id', user_id, 'title', title, 'note', note, 'due', due, 'priority', priority,
+                 'done', done, 'done_at', done_at, 'created_at', created_at)) from tasks), '[]'::jsonb));
   insert into app_global(key, value, updated_at) values ('lastBackup', jsonb_build_object('at', now()), now())
   on conflict (key) do update set value = excluded.value, updated_at = now();
   return r;
@@ -585,7 +864,7 @@ end $$;
 -- 復元：バックアップの内容で上書き・追加する（バックアップにないデータは消さない）。全部成功するか、何も変わらないかのどちらか
 create or replace function public.admin_restore(p_token uuid, p_data jsonb) returns jsonb
 language plpgsql volatile security definer set search_path = public, extensions as $$
-declare e jsonb; n_s int := 0; n_m int := 0; n_w int := 0;
+declare e jsonb; n_s int := 0; n_m int := 0; n_w int := 0; n_u int := 0; n_t int := 0;
 begin
   perform _auth(p_token, 'admin');
   if coalesce(p_data->>'app','') <> 'mepsfa-shift' then raise exception 'BAD_BACKUP'; end if;
@@ -610,7 +889,24 @@ begin
     on conflict (store_id, ym, staff_id) do update set data = excluded.data, updated_at = now();
     n_w := n_w + 1;
   end loop;
-  return jsonb_build_object('ok', true, 'stores', n_s, 'months', n_m, 'wishes', n_w);
+  for e in select * from jsonb_array_elements(coalesce(p_data->'users','[]'::jsonb)) loop
+    insert into users(id, login_id, name, pw_hash, store_id, store_role, staff_id, link_hash, created_at, updated_at)
+    values ((e->>'id')::uuid, e->>'login_id', e->>'name', e->>'pw_hash',
+            case when exists(select 1 from stores where id = (e->>'store_id')::uuid) then (e->>'store_id')::uuid end,
+            e->>'store_role', e->>'staff_id', e->>'link_hash', coalesce((e->>'created_at')::timestamptz, now()), now())
+    on conflict (id) do update set login_id = excluded.login_id, name = excluded.name, pw_hash = excluded.pw_hash, store_id = excluded.store_id,
+      store_role = excluded.store_role, staff_id = excluded.staff_id, link_hash = excluded.link_hash, updated_at = now();
+    n_u := n_u + 1;
+  end loop;
+  for e in select * from jsonb_array_elements(coalesce(p_data->'tasks','[]'::jsonb)) loop
+    insert into tasks(id, user_id, title, note, due, priority, done, done_at, created_at, updated_at)
+    values ((e->>'id')::uuid, (e->>'user_id')::uuid, e->>'title', coalesce(e->>'note',''), nullif(e->>'due','')::date, coalesce((e->>'priority')::int, 2),
+            coalesce((e->>'done')::boolean, false), nullif(e->>'done_at','')::timestamptz, coalesce((e->>'created_at')::timestamptz, now()), now())
+    on conflict (id) do update set title = excluded.title, note = excluded.note, due = excluded.due, priority = excluded.priority,
+      done = excluded.done, done_at = excluded.done_at, updated_at = now();
+    n_t := n_t + 1;
+  end loop;
+  return jsonb_build_object('ok', true, 'stores', n_s, 'months', n_m, 'wishes', n_w, 'users', n_u, 'tasks', n_t);
 end $$;
 
 -- ---------------------------------------------------------------------
@@ -632,7 +928,12 @@ grant execute on function
   public.delete_month(uuid, text), public.get_wish(uuid, text, text), public.save_wish(uuid, text, text, jsonb),
   public.save_request(uuid, text, text, jsonb),
   public.register_status(), public.admin_set_register(uuid, boolean, text), public.store_register(text, text, text),
-  public.admin_delete_store(uuid, text, text)
+  public.admin_delete_store(uuid, text, text),
+  public.user_register(text, text, text), public.user_login(text, text), public.user_me(uuid), public.user_logout(uuid),
+  public.user_update(uuid, text, text, text), public.user_store_staff(uuid, text), public.user_link_store(uuid, text, text, text, text),
+  public.user_unlink_store(uuid), public.user_store_session(uuid),
+  public.task_list(uuid), public.task_save(uuid, jsonb), public.task_delete(uuid, uuid), public.task_clear_done(uuid),
+  public.admin_list_users(uuid), public.admin_reset_user_password(uuid, text, text), public.admin_delete_user(uuid, text)
 to anon, authenticated;
 
 notify pgrst, 'reload schema';
